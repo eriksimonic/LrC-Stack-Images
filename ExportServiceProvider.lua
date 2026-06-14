@@ -21,10 +21,9 @@ exportServiceProvider.exportPresetFields = {
     { key = 'overwriteOutput', default = true },
 }
 
-local PLUGIN_VERSION = '1.1-ffmpeg-lighten'
+local PLUGIN_VERSION = '1.3-ffmpeg-lighten-original-name-sequence'
 local WINGET_COMMAND = 'winget install --id Hugin.Hugin -e'
 local ALIGN_TOOL_NAME = 'align_image_stack.exe'
-local FFMPEG_TOOL_NAME = 'ffmpeg.exe'
 local LIGHTEN_CHUNK_SIZE = 16
 local COMMON_HUGIN_BIN_PATHS = {
     'C:\\Program Files\\Hugin\\bin',
@@ -32,6 +31,7 @@ local COMMON_HUGIN_BIN_PATHS = {
 }
 
 exportServiceProvider.allowFileFormats = { 'TIFF' }
+
 exportServiceProvider.hideSections = {
     'fileNaming',
     'video',
@@ -103,20 +103,95 @@ local function timestamp()
     return os.date('%Y%m%d_%H%M%S')
 end
 
-local function getPathFromPhoto(photo)
-    if photo then
-        local catalog = LrApplication.activeCatalog()
-        local ok, path = pcall(function()
-            local result = nil
-            catalog:withReadAccessDo('Read source photo path', function()
-                result = photo:getRawMetadata('path')
-            end)
-            return result
+local filenameLookupDiagnostics = {}
+
+local function recordFilenameLookup(message)
+    if #filenameLookupDiagnostics < 80 then
+        filenameLookupDiagnostics[#filenameLookupDiagnostics + 1] = tostring(message)
+    end
+end
+
+local function readPhotoMetadata(photo, methodName, key, label)
+    if not photo then
+        recordFilenameLookup(label .. ': no photo object')
+        return nil
+    end
+
+    local okMethod, method = pcall(function()
+        return photo[methodName]
+    end)
+
+    if not okMethod or type(method) ~= 'function' then
+        recordFilenameLookup(label .. ': missing method ' .. tostring(methodName) .. ' -> ' .. tostring(method))
+        return nil
+    end
+
+    local catalog = LrApplication.activeCatalog()
+
+    local okRead, valueRead = pcall(function()
+        local result = nil
+        catalog:withReadAccessDo(label, function()
+            result = method(photo, key)
         end)
-        if ok and not isBlank(path) then
-            return normalizePath(path)
+        return result
+    end)
+
+    if okRead and not isBlank(valueRead) then
+        recordFilenameLookup(label .. ': read access OK -> ' .. tostring(valueRead))
+        return valueRead
+    end
+
+    if not okRead then
+        recordFilenameLookup(label .. ': read access failed -> ' .. tostring(valueRead))
+    else
+        recordFilenameLookup(label .. ': read access blank')
+    end
+
+    local okDirect, valueDirect = pcall(function()
+        return method(photo, key)
+    end)
+
+    if okDirect and not isBlank(valueDirect) then
+        recordFilenameLookup(label .. ': direct OK -> ' .. tostring(valueDirect))
+        return valueDirect
+    end
+
+    if not okDirect then
+        recordFilenameLookup(label .. ': direct failed -> ' .. tostring(valueDirect))
+    else
+        recordFilenameLookup(label .. ': direct blank')
+    end
+
+    return nil
+end
+
+local function getPathFromPhoto(photo)
+    local path = readPhotoMetadata(photo, 'getRawMetadata', 'path', 'photo raw path')
+    if not isBlank(path) then
+        return normalizePath(path)
+    end
+    return nil
+end
+
+local function getFilenameFromPhoto(photo)
+    local filename = readPhotoMetadata(photo, 'getRawMetadata', 'fileName', 'photo raw fileName')
+    if not isBlank(filename) then
+        return tostring(filename)
+    end
+
+    filename = readPhotoMetadata(photo, 'getFormattedMetadata', 'fileName', 'photo formatted fileName')
+    if not isBlank(filename) then
+        return tostring(filename)
+    end
+
+    local path = readPhotoMetadata(photo, 'getRawMetadata', 'path', 'photo raw path for filename')
+    if not isBlank(path) then
+        local leaf = LrPathUtils.leafName(normalizePath(path))
+        if not isBlank(leaf) then
+            return tostring(leaf)
         end
     end
+
     return nil
 end
 
@@ -143,6 +218,34 @@ local function getPhotoPath(rendition, fallbackPhotos, index)
     if fallbackPhotos and fallbackPhotos[index] then
         path = getPathFromPhoto(fallbackPhotos[index])
         if path then return path end
+    end
+
+    return nil
+end
+
+local function getPhotoFilename(rendition, fallbackPhotos, index)
+    local filename = nil
+
+    if rendition then
+        filename = getFilenameFromPhoto(rendition.photo)
+        if filename then return filename end
+
+        local okPhotoMethod, photoFromMethod = pcall(function()
+            return rendition:photo()
+        end)
+        filename = okPhotoMethod and getFilenameFromPhoto(photoFromMethod) or nil
+        if filename then return filename end
+
+        local okGetPhoto, photoFromGetPhoto = pcall(function()
+            return rendition:getPhoto()
+        end)
+        filename = okGetPhoto and getFilenameFromPhoto(photoFromGetPhoto) or nil
+        if filename then return filename end
+    end
+
+    if fallbackPhotos and fallbackPhotos[index] then
+        filename = getFilenameFromPhoto(fallbackPhotos[index])
+        if filename then return filename end
     end
 
     return nil
@@ -202,9 +305,20 @@ local function tableKeys(value)
     return table.concat(keys, ', ')
 end
 
-local function buildOutputFilename(firstRenderedPath, stamp)
-    local sourceName = LrPathUtils.leafName(firstRenderedPath) or 'stacked_image'
-    return sanitizeFilenameStem(sourceName) .. '_lighten_stack_' .. stamp .. '.tif'
+local function buildOutputFilename(firstOriginalFilename, firstSourcePath, stamp)
+    -- Final output name must come from the original Lightroom photo, not from Lightroom's temporary export name.
+    -- Lightroom may export temporary files as 1000.tif, 1001.tif, etc. for FFmpeg; those names are intentionally ignored here.
+    local sourceName = firstOriginalFilename
+
+    if isBlank(sourceName) and firstSourcePath then
+        sourceName = LrPathUtils.leafName(firstSourcePath)
+    end
+
+    if isBlank(sourceName) then
+        sourceName = 'stacked_image'
+    end
+
+    return sanitizeFilenameStem(sourceName) .. '_stack_' .. stamp .. '.tif'
 end
 
 local function buildWorkDirName(stamp)
@@ -288,7 +402,7 @@ function exportServiceProvider.sectionsForBottomOfDialog(f, propertyTable)
             },
             f:row {
                 f:static_text {
-                    title = "Use Lightroom's Export Location section to choose Same folder as original photo and a stack_temp_<date time> subfolder. The final stack is written to that folder's parent.",
+                    title = "The plugin copies rendered TIFFs to its own input_00001.tif sequence for FFmpeg. The final stack name is taken from the first original Lightroom photo, not from the temporary export filename.",
                     width_in_chars = 90,
                     height_in_lines = 2,
                 },
@@ -702,6 +816,8 @@ function exportServiceProvider.processRenderedPhotos(functionContext, exportCont
     }
 
     local fallbackPhotos = collectFallbackPhotos(exportContext)
+    local fallbackFirstFilename = getPhotoFilename(nil, fallbackPhotos, 1)
+    local fallbackFirstPath = getPhotoPath(nil, fallbackPhotos, 1)
 
     local workFiles = {}
     local sourceRenderedFiles = {}
@@ -709,7 +825,8 @@ function exportServiceProvider.processRenderedPhotos(functionContext, exportCont
     local total = exportContext.exportSession:countRenditions()
     local actualExportFolder = nil
     local sourceFolder = nil
-    local firstSourcePath = nil
+    local firstSourcePath = fallbackFirstPath
+    local firstOriginalFilename = fallbackFirstFilename
     local firstRenderedPath = nil
     local workDir = nil
     local originalsDir = nil
@@ -724,6 +841,12 @@ function exportServiceProvider.processRenderedPhotos(functionContext, exportCont
         end
 
         local sourcePath = getPhotoPath(rendition, fallbackPhotos, completed + 1)
+        local sourceFilename = getPhotoFilename(rendition, fallbackPhotos, completed + 1)
+
+        if completed == 0 then
+            if isBlank(firstSourcePath) then firstSourcePath = sourcePath end
+            if isBlank(firstOriginalFilename) then firstOriginalFilename = sourceFilename end
+        end
 
         local success, renderedPathOrMessage = rendition:waitForRender()
         if not success then
@@ -736,7 +859,8 @@ function exportServiceProvider.processRenderedPhotos(functionContext, exportCont
         if not actualExportFolder then
             actualExportFolder = renderedFolder
             firstRenderedPath = renderedPath
-            if sourcePath then firstSourcePath = sourcePath end
+            if isBlank(firstSourcePath) then firstSourcePath = sourcePath end
+            if isBlank(firstOriginalFilename) then firstOriginalFilename = sourceFilename end
 
             if LrPathUtils.leafName(actualExportFolder) == buildWorkDirName(stamp) then
                 sourceFolder = normalizePath(LrPathUtils.parent(actualExportFolder))
@@ -759,7 +883,7 @@ function exportServiceProvider.processRenderedPhotos(functionContext, exportCont
                 )
                 error('Could not determine the original source folder. Lightroom rendered to:\n' .. tostring(actualExportFolder) .. '\n\nExpected a folder named:\n' .. buildWorkDirName(stamp) .. '\n\nThis usually means Lightroom did not honor the same-folder export destination setting.')
             end
-            outputPath = LrPathUtils.child(sourceFolder, buildOutputFilename(firstSourcePath or firstRenderedPath, stamp))
+            outputPath = LrPathUtils.child(sourceFolder, buildOutputFilename(firstOriginalFilename, firstSourcePath, stamp))
             workDir = actualExportFolder
             originalsDir = LrPathUtils.child(workDir, 'originals')
             alignedDir = LrPathUtils.child(workDir, 'aligned')
@@ -786,8 +910,12 @@ function exportServiceProvider.processRenderedPhotos(functionContext, exportCont
     local diagnosticPath = LrPathUtils.child(workDir, 'image_stacker_diagnostic.txt')
     writeTextFile(diagnosticPath,
         'Plugin version:\n' .. PLUGIN_VERSION .. '\n\n' ..
-        'First selected source file, if available:\n' .. tostring(firstSourcePath or '') .. '\n\n' ..
-        'First rendered file:\n' .. tostring(firstRenderedPath) .. '\n\n' ..
+        'First original Lightroom filename used for output name:\n' .. tostring(firstOriginalFilename or '') .. '\n\n' ..
+        'Fallback first filename from catalog/export session:\n' .. tostring(fallbackFirstFilename or '') .. '\n\n' ..
+        'First original Lightroom source path, if available:\n' .. tostring(firstSourcePath or '') .. '\n\n' ..
+        'Fallback first path from catalog/export session:\n' .. tostring(fallbackFirstPath or '') .. '\n\n' ..
+        'Filename lookup diagnostics:\n' .. table.concat(filenameLookupDiagnostics, '\n') .. '\n\n' ..
+        'First rendered temporary file from Lightroom:\n' .. tostring(firstRenderedPath) .. '\n\n' ..
         'Source/output folder:\n' .. tostring(sourceFolder) .. '\n\n' ..
         'Lightroom stack_temp render folder:\n' .. tostring(actualExportFolder) .. '\n\n' ..
         'Stale/nominal Lightroom property LR_export_destinationPathPrefix:\n' .. tostring(propertyTable.LR_export_destinationPathPrefix or '') .. '\n\n' ..
@@ -911,8 +1039,8 @@ function exportServiceProvider.processRenderedPhotos(functionContext, exportCont
         local cleanupFailurePath = LrPathUtils.child(sourceFolder, 'image_stacker_cleanup_failures_' .. stamp .. '.txt')
         writeTextFile(cleanupFailurePath, table.concat(cleanupFailures, '\n') .. '\n')
         LrDialogs.message('Image stack complete, but cleanup was incomplete', 'Created and imported:\n' .. outputPath .. '\n\nSome temporary files could not be deleted. Failure list:\n' .. cleanupFailurePath, 'warning')
-    else
-        LrDialogs.message('Image stack complete', 'Created and imported:\n' .. outputPath, 'info')
+    --else
+       --LrDialogs.message('Image stack complete', 'Created and imported:\n' .. outputPath, 'info')
     end
 end
 
