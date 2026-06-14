@@ -14,26 +14,18 @@ local exportServiceProvider = {}
 exportServiceProvider.exportPresetFields = {
     { key = 'huginBinPath', default = '' },
     { key = 'alignToolPath', default = '' },
-    { key = 'stackToolPath', default = '' },
     { key = 'ffmpegToolPath', default = 'ffmpeg' },
     { key = 'runAlignment', default = true },
     { key = 'stackRunStamp', default = '' },
-    { key = 'useTrueAverageStack', default = true },
-    { key = 'enfuseExposureWeight', default = 0 },
-    { key = 'enfuseSaturationWeight', default = 0 },
-    { key = 'enfuseContrastWeight', default = 0 },
-    { key = 'enfuseEntropyWeight', default = 0 },
-    { key = 'enfuseUseHardMask', default = false },
-    { key = 'enfuseExtraArgs', default = '' },
     { key = 'deleteTemporaryFiles', default = true },
     { key = 'overwriteOutput', default = true },
 }
 
-local PLUGIN_VERSION = '1.0'
+local PLUGIN_VERSION = '1.1-ffmpeg-lighten'
 local WINGET_COMMAND = 'winget install --id Hugin.Hugin -e'
 local ALIGN_TOOL_NAME = 'align_image_stack.exe'
-local STACK_TOOL_NAME = 'enfuse.exe'
 local FFMPEG_TOOL_NAME = 'ffmpeg.exe'
+local LIGHTEN_CHUNK_SIZE = 16
 local COMMON_HUGIN_BIN_PATHS = {
     'C:\\Program Files\\Hugin\\bin',
     'C:\\Program Files (x86)\\Hugin\\bin',
@@ -71,7 +63,7 @@ end
 
 local function findDefaultHuginBinPath()
     for _, path in ipairs(COMMON_HUGIN_BIN_PATHS) do
-        if LrFileUtils.exists(childExecutable(path, STACK_TOOL_NAME)) then
+        if LrFileUtils.exists(childExecutable(path, ALIGN_TOOL_NAME)) then
             return path
         end
     end
@@ -109,13 +101,6 @@ end
 
 local function timestamp()
     return os.date('%Y%m%d_%H%M%S')
-end
-
-local function numberOrDefault(value, default)
-    local number = tonumber(value)
-    if number == nil then return default end
-    if number < 0 then return 0 end
-    return number
 end
 
 local function getPathFromPhoto(photo)
@@ -219,7 +204,7 @@ end
 
 local function buildOutputFilename(firstRenderedPath, stamp)
     local sourceName = LrPathUtils.leafName(firstRenderedPath) or 'stacked_image'
-    return sanitizeFilenameStem(sourceName) .. '_stack_' .. stamp .. '.tif'
+    return sanitizeFilenameStem(sourceName) .. '_lighten_stack_' .. stamp .. '.tif'
 end
 
 local function buildWorkDirName(stamp)
@@ -254,13 +239,6 @@ function exportServiceProvider.startDialog(propertyTable)
     if isBlank(propertyTable.huginBinPath) then propertyTable.huginBinPath = findDefaultHuginBinPath() end
     if isBlank(propertyTable.ffmpegToolPath) then propertyTable.ffmpegToolPath = 'ffmpeg' end
     if propertyTable.runAlignment == nil then propertyTable.runAlignment = true end
-    if propertyTable.useTrueAverageStack == nil then propertyTable.useTrueAverageStack = true end
-    if propertyTable.enfuseExposureWeight == nil then propertyTable.enfuseExposureWeight = 0 end
-    if propertyTable.enfuseSaturationWeight == nil then propertyTable.enfuseSaturationWeight = 0 end
-    if propertyTable.enfuseContrastWeight == nil then propertyTable.enfuseContrastWeight = 0 end
-    if propertyTable.enfuseEntropyWeight == nil then propertyTable.enfuseEntropyWeight = 0 end
-    if propertyTable.enfuseUseHardMask == nil then propertyTable.enfuseUseHardMask = false end
-    if propertyTable.enfuseExtraArgs == nil then propertyTable.enfuseExtraArgs = '' end
     if propertyTable.deleteTemporaryFiles == nil then propertyTable.deleteTemporaryFiles = true end
     if propertyTable.overwriteOutput == nil then propertyTable.overwriteOutput = true end
 end
@@ -269,7 +247,7 @@ function exportServiceProvider.sectionsForBottomOfDialog(f, propertyTable)
     return {
         {
             title = 'Image Stacker',
-            synopsis = 'first image name + stack + date/time',
+            synopsis = 'Photoshop Lighten stack with FFmpeg',
             f:row {
                 f:static_text { title = 'Hugin bin folder', width = 140 },
                 f:edit_field { value = bind 'huginBinPath', width_in_chars = 55 },
@@ -287,14 +265,6 @@ function exportServiceProvider.sectionsForBottomOfDialog(f, propertyTable)
                 },
             },
             f:row {
-                f:static_text { title = 'Stacking tool override', width = 140 },
-                f:edit_field { value = bind 'stackToolPath', width_in_chars = 55 },
-                f:push_button {
-                    title = 'Browse...',
-                    action = function() chooseFile('Choose enfuse.exe', propertyTable, 'stackToolPath') end,
-                },
-            },
-            f:row {
                 f:static_text { title = 'FFmpeg tool', width = 140 },
                 f:edit_field { value = bind 'ffmpegToolPath', width_in_chars = 55 },
                 f:push_button {
@@ -306,65 +276,10 @@ function exportServiceProvider.sectionsForBottomOfDialog(f, propertyTable)
                 f:checkbox { title = 'Run alignment before stacking', value = bind 'runAlignment' },
             },
             f:row {
-                f:checkbox {
-                    title = 'Use Photoshop Lighten / luminosity stack',
-                    value = bind 'useTrueAverageStack',
-                },
                 f:static_text {
-                    title = 'Uses FFmpeg Lighten blending, like Photoshop layer Lighten stacking. This keeps the brightest pixel contribution instead of averaging frames.',
-                    width_in_chars = 75,
-                },
-            },
-            f:row {
-                f:static_text { title = 'Exposure weight', width = 140 },
-                f:edit_field { value = bind 'enfuseExposureWeight', width_in_chars = 8 },
-                f:static_text {
-                    title = '0 for neutral stack; higher values favor locally well-exposed pixels and may create halos.',
-                    width_in_chars = 75,
-                },
-            },
-            f:row {
-                f:static_text { title = 'Saturation weight', width = 140 },
-                f:edit_field { value = bind 'enfuseSaturationWeight', width_in_chars = 8 },
-                f:static_text {
-                    title = '0 ignores color saturation; higher values favor more saturated pixels.',
-                    width_in_chars = 75,
-                },
-            },
-            f:row {
-                f:static_text { title = 'Contrast weight', width = 140 },
-                f:edit_field { value = bind 'enfuseContrastWeight', width_in_chars = 8 },
-                f:static_text {
-                    title = '0 ignores local contrast; higher values behave more like focus/contrast fusion.',
-                    width_in_chars = 75,
-                },
-            },
-            f:row {
-                f:static_text { title = 'Entropy weight', width = 140 },
-                f:edit_field { value = bind 'enfuseEntropyWeight', width_in_chars = 8 },
-                f:static_text {
-                    title = '0 ignores local detail entropy; use carefully because it can change faint nebulosity.',
-                    width_in_chars = 75,
-                },
-            },
-            f:row {
-                f:checkbox {
-                    title = 'Use enfuse hard mask',
-                    value = bind 'enfuseUseHardMask',
-                },
-                f:static_text {
-                    title = 'Chooses winning pixels more abruptly; useful for focus stacks, usually off for luminosity stacks.',
-                    width_in_chars = 75,
-                },
-            },
-            f:row {
-                f:static_text { title = 'Extra enfuse args', width = 140 },
-                f:edit_field { value = bind 'enfuseExtraArgs', width_in_chars = 55 },
-            },
-            f:row {
-                f:static_text {
-                   title = "Recommended luminosity/lighten stack: Photoshop Lighten on. Enfuse exposure fusion: Lighten off, exposure 1, others 0. Focus-like stack: Lighten off, contrast 1, hard mask on.",                    width_in_chars = 90,
-                   height_in_lines = 3,
+                    title = 'Stack mode: FFmpeg Photoshop Lighten. This keeps the brightest pixel contribution instead of averaging frames. Enfuse has been removed.',
+                    width_in_chars = 90,
+                    height_in_lines = 2,
                 },
             },
             f:row {
@@ -380,7 +295,7 @@ function exportServiceProvider.sectionsForBottomOfDialog(f, propertyTable)
             },
             f:row {
                 f:static_text {
-                    title = "Leave tool overrides blank to use the Hugin bin folder, common Hugin install folders, or PATH. If Hugin is missing, install with: " .. WINGET_COMMAND,
+                    title = 'Leave FFmpeg as ffmpeg if it is available in PATH, or browse to ffmpeg.exe. Hugin is only needed when alignment is enabled. If Hugin is missing, install with: ' .. WINGET_COMMAND,
                     width_in_chars = 90,
                     height_in_lines = 2,
                 },
@@ -467,10 +382,10 @@ local function requireTool(toolPath, label)
     if executableExists(toolPath) then return end
 
     local message = label .. ' was not found:\n' .. tostring(toolPath) ..
-        '\n\nInstall Hugin command-line tools with:\n\n' .. WINGET_COMMAND ..
-        '\n\nThen restart Lightroom Classic, choose the Hugin bin folder, or browse to the executable in this export dialog.'
+        '\n\nIf this is FFmpeg, install FFmpeg and restart Lightroom Classic, or browse to ffmpeg.exe in this export dialog.' ..
+        '\n\nIf this is Hugin alignment, install Hugin command-line tools with:\n\n' .. WINGET_COMMAND
     LrDialogs.message('Image Stacker tool missing', message, 'critical')
-    error(label .. ' is not installed or was not found. Install with: ' .. WINGET_COMMAND)
+    error(label .. ' is not installed or was not found.')
 end
 
 local function waitForExit(exitPath, progressScope, title, cancelScope)
@@ -543,119 +458,62 @@ local function writeAlignBatch(p)
     return 'cmd.exe /C start "" /B ' .. quote(batPath), logPath, batPath, exitPath, alignedPrefix
 end
 
-local function writeStackBatch(p)
-    local logPath = LrPathUtils.child(p.workDir, 'enfuse_stack.log')
-    local exitPath = LrPathUtils.child(p.workDir, 'stack_exit_code.txt')
-    local batPath = LrPathUtils.child(p.workDir, 'run_enfuse_stack.bat')
-    local outputCheck = ''
-
-    if not p.overwriteOutput then
-        outputCheck = 'if exist "%OUTPUT%" (\r\n  echo ERROR: Output already exists and overwrite is disabled. >> "%LOG%"\r\n  > "%EXITFILE%" echo 10\r\n  exit /b 10\r\n)'
-    else
-        outputCheck = 'if exist "%OUTPUT%" del /q "%OUTPUT%" >> "%LOG%" 2>&1'
+local function buildLightenFilter(inputCount)
+    if inputCount < 2 then
+        error('Lighten stack needs at least two inputs.')
     end
 
-    local hardMaskArg = p.enfuseUseHardMask and ' --hard-mask' or ''
-    local extraArgs = isBlank(p.enfuseExtraArgs) and '' or (' ' .. tostring(p.enfuseExtraArgs))
+    local parts = {}
+    parts[#parts + 1] = '[0:v][1:v]blend=all_mode=lighten[tmp1]'
 
-    local command = quote(p.stackToolPath) ..
-        ' --output=' .. quote(p.outputPath) ..
-        ' --exposure-weight=' .. tostring(p.enfuseExposureWeight) ..
-        ' --saturation-weight=' .. tostring(p.enfuseSaturationWeight) ..
-        ' --contrast-weight=' .. tostring(p.enfuseContrastWeight) ..
-        ' --entropy-weight=' .. tostring(p.enfuseEntropyWeight) ..
-        hardMaskArg ..
-        extraArgs ..
-        ' ' ..
-        table.concat(p.inputFilesQuoted, ' ')
-
-    local bat = table.concat({
-        '@echo off',
-        'setlocal',
-        'set "LOG=' .. logPath .. '"',
-        'set "EXITFILE=' .. exitPath .. '"',
-        'set "OUTPUT=' .. p.outputPath .. '"',
-        'if exist "%EXITFILE%" del /q "%EXITFILE%" >nul 2>&1',
-        'echo ===== Lightroom Image Stacker Luminosity Stack ===== > "%LOG%"',
-        'echo Date: %DATE% %TIME% >> "%LOG%"',
-        'echo Working directory: ' .. p.workDir .. ' >> "%LOG%"',
-        'echo Output: %OUTPUT% >> "%LOG%"',
-        'echo Command: >> "%LOG%"',
-        'echo ' .. command:gsub('%%', '%%%%') .. ' >> "%LOG%"',
-        'echo. >> "%LOG%"',
-        outputCheck,
-        command .. ' >> "%LOG%" 2>&1',
-        'set "STACK_EXIT=%ERRORLEVEL%"',
-        'echo. >> "%LOG%"',
-        'echo enfuse exit code: %STACK_EXIT% >> "%LOG%"',
-        'if not "%STACK_EXIT%"=="0" (',
-        '  > "%EXITFILE%" echo %STACK_EXIT%',
-        '  exit /b %STACK_EXIT%',
-        ')',
-        'if not exist "%OUTPUT%" (',
-        '  echo ERROR: enfuse returned success but output file was not found. >> "%LOG%"',
-        '  > "%EXITFILE%" echo 2',
-        '  exit /b 2',
-        ')',
-        'for %%A in ("%OUTPUT%") do if %%~zA LSS 1 (',
-        '  echo ERROR: Output file exists but is empty. >> "%LOG%"',
-        '  > "%EXITFILE%" echo 3',
-        '  exit /b 3',
-        ')',
-        'for %%A in ("%OUTPUT%") do echo Output size: %%~zA bytes >> "%LOG%"',
-        '> "%EXITFILE%" echo 0',
-        'exit /b 0',
-    }, '\r\n')
-
-    writeTextFile(batPath, bat)
-    return 'cmd.exe /C start "" /B ' .. quote(batPath), logPath, batPath, exitPath
-end
-
-local function repeatWeights(count)
-    local weights = {}
-    for i = 1, count do
-        weights[#weights + 1] = '1'
+    for index = 3, inputCount do
+        local previousLabel = '[tmp' .. tostring(index - 2) .. ']'
+        local inputLabel = '[' .. tostring(index - 1) .. ':v]'
+        local outputLabel = '[tmp' .. tostring(index - 1) .. ']'
+        parts[#parts + 1] = previousLabel .. inputLabel .. 'blend=all_mode=lighten' .. outputLabel
     end
-    return table.concat(weights, ' ')
+
+    local lastTemp = '[tmp' .. tostring(inputCount - 1) .. ']'
+    parts[#parts + 1] = lastTemp .. 'format=rgb48le[out]'
+
+    return table.concat(parts, ';')
 end
 
-local function repeatFilterWeights(count)
-    local weights = {}
-    for i = 1, count do
-        weights[#weights + 1] = '1'
+local function buildLightenBlendCommand(ffmpegToolPath, inputPaths, outputPath)
+    if #inputPaths < 2 then
+        error('Lighten blend command needs at least two inputs.')
     end
-    return table.concat(weights, '\\ ')
-end
 
-local function buildAverageBlendCommand(p)
     local inputs = {}
-    for _, path in ipairs(p.inputPaths) do
+    for _, path in ipairs(inputPaths) do
         inputs[#inputs + 1] = ' -i ' .. quote(path)
     end
 
-    local inputLabels = {}
-    for index = 1, #p.inputPaths do
-        inputLabels[#inputLabels + 1] = '[' .. tostring(index - 1) .. ':v]'
-    end
-    local filter = table.concat(inputLabels, '') ..
-        'mix=inputs=' .. tostring(#p.inputPaths) ..
-        ':weights=' .. repeatFilterWeights(#p.inputPaths) ..
-        ':scale=1' ..
-        '[avg]'
+    local filter = buildLightenFilter(#inputPaths)
 
-    return quote(p.ffmpegToolPath) ..
+    return quote(ffmpegToolPath) ..
         ' -hide_banner -y' ..
         table.concat(inputs, '') ..
         ' -filter_complex ' .. quote(filter) ..
-        ' -map ' .. quote('[avg]') ..
-        ' -frames:v 1 ' .. quote(p.outputPath)
+        ' -map ' .. quote('[out]') ..
+        ' -frames:v 1 ' .. quote(outputPath)
 end
 
-local function writeAverageStackBatch(p)
-    local logPath = LrPathUtils.child(p.workDir, 'ffmpeg_average_stack.log')
-    local exitPath = LrPathUtils.child(p.workDir, 'average_exit_code.txt')
-    local batPath = LrPathUtils.child(p.workDir, 'run_ffmpeg_average_stack.bat')
+local function writeLightenStackBatch(p)
+    local logPath = LrPathUtils.child(p.workDir, 'ffmpeg_lighten_stack.log')
+    local exitPath = LrPathUtils.child(p.workDir, 'lighten_exit_code.txt')
+    local batPath = LrPathUtils.child(p.workDir, 'run_ffmpeg_lighten_stack.bat')
+    local partialDir = LrPathUtils.child(p.workDir, 'ffmpeg_lighten_partials')
     local outputCheck = ''
+
+    ensureDirectory(partialDir)
+
+    local existingPartials = LrFileUtils.files(partialDir)
+    if existingPartials then
+        for path in existingPartials do
+            deleteFileSafely(path)
+        end
+    end
 
     if not p.overwriteOutput then
         outputCheck = 'if exist "%OUTPUT%" (\r\n  echo ERROR: Output already exists and overwrite is disabled. >> "%LOG%"\r\n  > "%EXITFILE%" echo 10\r\n  exit /b 10\r\n)'
@@ -663,50 +521,98 @@ local function writeAverageStackBatch(p)
         outputCheck = 'if exist "%OUTPUT%" del /q "%OUTPUT%" >> "%LOG%" 2>&1'
     end
 
-    local frameCount = tonumber(p.frameCount) or 1
-    local command = buildAverageBlendCommand(p)
-    local batchCommand = command:gsub('%%', '%%%%')
-
-    local bat = table.concat({
+    local frameCount = tonumber(p.frameCount) or #p.inputPaths
+    local lines = {
         '@echo off',
         'setlocal',
         'set "LOG=' .. logPath .. '"',
         'set "EXITFILE=' .. exitPath .. '"',
         'set "OUTPUT=' .. p.outputPath .. '"',
         'if exist "%EXITFILE%" del /q "%EXITFILE%" >nul 2>&1',
-        'echo ===== Lightroom Image Stacker True Average Stack ===== > "%LOG%"',
+        'echo ===== Lightroom Image Stacker FFmpeg Photoshop Lighten Stack ===== > "%LOG%"',
         'echo Date: %DATE% %TIME% >> "%LOG%"',
         'echo Working directory: ' .. p.workDir .. ' >> "%LOG%"',
         'echo Output: %OUTPUT% >> "%LOG%"',
         'echo Frame count: ' .. tostring(frameCount) .. ' >> "%LOG%"',
-        'echo Command: >> "%LOG%"',
-        'echo ' .. batchCommand .. ' >> "%LOG%"',
+        'echo Mode: blend=all_mode=lighten >> "%LOG%"',
+        'echo Chunk size: ' .. tostring(LIGHTEN_CHUNK_SIZE) .. ' >> "%LOG%"',
         'echo. >> "%LOG%"',
         outputCheck,
-        batchCommand .. ' >> "%LOG%" 2>&1',
-        'set "AVERAGE_EXIT=%ERRORLEVEL%"',
-        'echo. >> "%LOG%"',
-        'echo ffmpeg average stack exit code: %AVERAGE_EXIT% >> "%LOG%"',
-        'if not "%AVERAGE_EXIT%"=="0" (',
-        '  > "%EXITFILE%" echo %AVERAGE_EXIT%',
-        '  exit /b %AVERAGE_EXIT%',
-        ')',
-        'if not exist "%OUTPUT%" (',
-        '  echo ERROR: ffmpeg returned success but output file was not found. >> "%LOG%"',
-        '  > "%EXITFILE%" echo 2',
-        '  exit /b 2',
-        ')',
-        'for %%A in ("%OUTPUT%") do if %%~zA LSS 1 (',
-        '  echo ERROR: Output file exists but is empty. >> "%LOG%"',
-        '  > "%EXITFILE%" echo 3',
-        '  exit /b 3',
-        ')',
-        'for %%A in ("%OUTPUT%") do echo Output size: %%~zA bytes >> "%LOG%"',
-        '> "%EXITFILE%" echo 0',
-        'exit /b 0',
-    }, '\r\n')
+    }
 
-    writeTextFile(batPath, bat)
+    local currentInputs = p.inputPaths
+    local pass = 1
+
+    while #currentInputs > 1 do
+        local nextInputs = {}
+        local chunkIndex = 1
+        local index = 1
+
+        while index <= #currentInputs do
+            local chunk = {}
+            local lastIndex = math.min(index + LIGHTEN_CHUNK_SIZE - 1, #currentInputs)
+
+            for i = index, lastIndex do
+                chunk[#chunk + 1] = currentInputs[i]
+            end
+
+            if #chunk == 1 then
+                nextInputs[#nextInputs + 1] = chunk[1]
+            else
+                local partialOutput = LrPathUtils.child(
+                    partialDir,
+                    string.format('lighten_pass_%02d_chunk_%05d.tif', pass, chunkIndex)
+                )
+                local command = buildLightenBlendCommand(p.ffmpegToolPath, chunk, partialOutput)
+                local batchCommand = command:gsub('%%', '%%%%')
+
+                lines[#lines + 1] = 'echo Pass ' .. tostring(pass) .. ', chunk ' .. tostring(chunkIndex) .. ', inputs ' .. tostring(#chunk) .. ' >> "%LOG%"'
+                lines[#lines + 1] = batchCommand .. ' >> "%LOG%" 2>&1'
+                lines[#lines + 1] = 'set "LIGHTEN_EXIT=%ERRORLEVEL%"'
+                lines[#lines + 1] = 'if not "%LIGHTEN_EXIT%"=="0" ('
+                lines[#lines + 1] = '  echo ERROR: FFmpeg Lighten stack failed. Exit code: %LIGHTEN_EXIT% >> "%LOG%"'
+                lines[#lines + 1] = '  > "%EXITFILE%" echo %LIGHTEN_EXIT%'
+                lines[#lines + 1] = '  exit /b %LIGHTEN_EXIT%'
+                lines[#lines + 1] = ')'
+                lines[#lines + 1] = 'if not exist ' .. quote(partialOutput) .. ' ('
+                lines[#lines + 1] = '  echo ERROR: Partial output was not created: ' .. partialOutput .. ' >> "%LOG%"'
+                lines[#lines + 1] = '  > "%EXITFILE%" echo 2'
+                lines[#lines + 1] = '  exit /b 2'
+                lines[#lines + 1] = ')'
+
+                nextInputs[#nextInputs + 1] = partialOutput
+            end
+
+            index = index + LIGHTEN_CHUNK_SIZE
+            chunkIndex = chunkIndex + 1
+        end
+
+        currentInputs = nextInputs
+        pass = pass + 1
+    end
+
+    lines[#lines + 1] = 'copy /Y ' .. quote(currentInputs[1]) .. ' "%OUTPUT%" >> "%LOG%" 2>&1'
+    lines[#lines + 1] = 'set "COPY_EXIT=%ERRORLEVEL%"'
+    lines[#lines + 1] = 'if not "%COPY_EXIT%"=="0" ('
+    lines[#lines + 1] = '  echo ERROR: Could not copy final Lighten stack to output. Exit code: %COPY_EXIT% >> "%LOG%"'
+    lines[#lines + 1] = '  > "%EXITFILE%" echo %COPY_EXIT%'
+    lines[#lines + 1] = '  exit /b %COPY_EXIT%'
+    lines[#lines + 1] = ')'
+    lines[#lines + 1] = 'if not exist "%OUTPUT%" ('
+    lines[#lines + 1] = '  echo ERROR: FFmpeg returned success but output file was not found. >> "%LOG%"'
+    lines[#lines + 1] = '  > "%EXITFILE%" echo 2'
+    lines[#lines + 1] = '  exit /b 2'
+    lines[#lines + 1] = ')'
+    lines[#lines + 1] = 'for %%A in ("%OUTPUT%") do if %%~zA LSS 1 ('
+    lines[#lines + 1] = '  echo ERROR: Output file exists but is empty. >> "%LOG%"'
+    lines[#lines + 1] = '  > "%EXITFILE%" echo 3'
+    lines[#lines + 1] = '  exit /b 3'
+    lines[#lines + 1] = ')'
+    lines[#lines + 1] = 'for %%A in ("%OUTPUT%") do echo Output size: %%~zA bytes >> "%LOG%"'
+    lines[#lines + 1] = '> "%EXITFILE%" echo 0'
+    lines[#lines + 1] = 'exit /b 0'
+
+    writeTextFile(batPath, table.concat(lines, '\r\n'))
     return 'cmd.exe /C start "" /B ' .. quote(batPath), logPath, batPath, exitPath
 end
 
@@ -723,21 +629,6 @@ local function listExistingAlignedFiles(alignedDir)
     end
     table.sort(paths)
     return paths
-end
-
-local function prepareAverageInputSequence(inputPaths, averageInputDir)
-    ensureDirectory(averageInputDir)
-    local existingFiles = LrFileUtils.files(averageInputDir)
-    if existingFiles then
-        for path in existingFiles do
-            deleteFileSafely(path)
-        end
-    end
-
-    for index, path in ipairs(inputPaths) do
-        local targetPath = LrPathUtils.child(averageInputDir, string.format('input_%05d.tif', index))
-        copyToWorkFile(path, targetPath)
-    end
 end
 
 local function importStackedImage(outputPath)
@@ -796,23 +687,11 @@ end
 
 function exportServiceProvider.processRenderedPhotos(functionContext, exportContext)
     local propertyTable = exportContext.propertyTable
-    local stackToolPath = resolveToolPath(propertyTable.stackToolPath, propertyTable.huginBinPath, STACK_TOOL_NAME, 'enfuse')
     local alignToolPath = resolveToolPath(propertyTable.alignToolPath, propertyTable.huginBinPath, ALIGN_TOOL_NAME, 'align_image_stack')
     local ffmpegToolPath = isBlank(propertyTable.ffmpegToolPath) and 'ffmpeg' or tostring(propertyTable.ffmpegToolPath)
     local stamp = isBlank(propertyTable.stackRunStamp) and timestamp() or tostring(propertyTable.stackRunStamp)
-    local useTrueAverageStack = propertyTable.useTrueAverageStack == true
-    local enfuseExposureWeight = numberOrDefault(propertyTable.enfuseExposureWeight, 0)
-    local enfuseSaturationWeight = numberOrDefault(propertyTable.enfuseSaturationWeight, 0)
-    local enfuseContrastWeight = numberOrDefault(propertyTable.enfuseContrastWeight, 0)
-    local enfuseEntropyWeight = numberOrDefault(propertyTable.enfuseEntropyWeight, 0)
-    local enfuseUseHardMask = propertyTable.enfuseUseHardMask == true
-    local enfuseExtraArgs = tostring(propertyTable.enfuseExtraArgs or '')
 
-    if useTrueAverageStack then
-        requireTool(ffmpegToolPath, 'True average stacking tool ffmpeg')
-    else
-        requireTool(stackToolPath, 'Stacking tool enfuse')
-    end
+    requireTool(ffmpegToolPath, 'FFmpeg stacking tool')
     if propertyTable.runAlignment then
         requireTool(alignToolPath, 'Alignment tool align_image_stack')
     end
@@ -915,17 +794,10 @@ function exportServiceProvider.processRenderedPhotos(functionContext, exportCont
         'Run alignment:\n' .. tostring(propertyTable.runAlignment) .. '\n\n' ..
         'Configured Hugin bin folder:\n' .. tostring(propertyTable.huginBinPath or '') .. '\n\n' ..
         'Configured alignment tool override:\n' .. tostring(propertyTable.alignToolPath or '') .. '\n\n' ..
-        'Configured stacking tool override:\n' .. tostring(propertyTable.stackToolPath or '') .. '\n\n' ..
         'Resolved alignment tool:\n' .. tostring(alignToolPath or '') .. '\n\n' ..
-        'Resolved stacking tool:\n' .. tostring(stackToolPath or '') .. '\n\n' ..
         'Resolved ffmpeg tool:\n' .. tostring(ffmpegToolPath or '') .. '\n\n' ..
-        'Use true average stack:\n' .. tostring(useTrueAverageStack) .. '\n\n' ..
-        'Enfuse exposure weight:\n' .. tostring(enfuseExposureWeight) .. '\n\n' ..
-        'Enfuse saturation weight:\n' .. tostring(enfuseSaturationWeight) .. '\n\n' ..
-        'Enfuse contrast weight:\n' .. tostring(enfuseContrastWeight) .. '\n\n' ..
-        'Enfuse entropy weight:\n' .. tostring(enfuseEntropyWeight) .. '\n\n' ..
-        'Enfuse hard mask:\n' .. tostring(enfuseUseHardMask) .. '\n\n' ..
-        'Extra enfuse args:\n' .. tostring(enfuseExtraArgs) .. '\n\n' ..
+        'Stack mode:\nFFmpeg Photoshop Lighten blend\n\n' ..
+        'Lighten chunk size:\n' .. tostring(LIGHTEN_CHUNK_SIZE) .. '\n\n' ..
         'Output path:\n' .. tostring(outputPath) .. '\n\n' ..
         'Working TIFFs:\n' .. table.concat(workFiles, '\n') .. '\n'
     )
@@ -978,54 +850,32 @@ function exportServiceProvider.processRenderedPhotos(functionContext, exportCont
         progressScope:setPortionComplete(75, 100)
     end
 
-    progressScope:setCaption(useTrueAverageStack and 'Starting true average stack...' or 'Starting enfuse stack...')
+    progressScope:setCaption('Starting FFmpeg Photoshop Lighten stack...')
     progressScope:setPortionComplete(78, 100)
 
-    local quotedStackInputs = {}
-    for _, path in ipairs(stackInputs) do
-        quotedStackInputs[#quotedStackInputs + 1] = quote(path)
-    end
-
-    local stackCommand, stackLogPath, stackBatPath, stackExitPath
-    if useTrueAverageStack then
-        stackCommand, stackLogPath, stackBatPath, stackExitPath = writeAverageStackBatch {
-            ffmpegToolPath = ffmpegToolPath,
-            workDir = workDir,
-            inputPaths = stackInputs,
-            frameCount = #stackInputs,
-            outputPath = outputPath,
-            overwriteOutput = propertyTable.overwriteOutput,
-        }
-    else
-        stackCommand, stackLogPath, stackBatPath, stackExitPath = writeStackBatch {
-            stackToolPath = stackToolPath,
-            workDir = workDir,
-            outputPath = outputPath,
-            inputFilesQuoted = quotedStackInputs,
-            overwriteOutput = propertyTable.overwriteOutput,
-            enfuseExposureWeight = enfuseExposureWeight,
-            enfuseSaturationWeight = enfuseSaturationWeight,
-            enfuseContrastWeight = enfuseContrastWeight,
-            enfuseEntropyWeight = enfuseEntropyWeight,
-            enfuseUseHardMask = enfuseUseHardMask,
-            enfuseExtraArgs = enfuseExtraArgs,
-        }
-    end
+    local stackCommand, stackLogPath, stackBatPath, stackExitPath = writeLightenStackBatch {
+        ffmpegToolPath = ffmpegToolPath,
+        workDir = workDir,
+        inputPaths = stackInputs,
+        frameCount = #stackInputs,
+        outputPath = outputPath,
+        overwriteOutput = propertyTable.overwriteOutput,
+    }
 
     local stackScope = LrProgressScope {
-        title = useTrueAverageStack and 'Image Stacker true average' or 'Image Stacker enfuse blend',
+        title = 'Image Stacker FFmpeg Lighten',
         functionContext = functionContext,
     }
-    stackScope:setCaption(useTrueAverageStack and 'FFmpeg is averaging the stacked TIFF...' or 'enfuse is creating the stacked TIFF...')
+    stackScope:setCaption('FFmpeg is Lighten-blending the stacked TIFF...')
 
     local stackLaunchExitCode = LrTasks.execute(stackCommand)
     if stackLaunchExitCode ~= 0 then
         finishProgressScope(stackScope)
-        LrDialogs.message('Stacking launch failed', 'Could not start the stacking tool.\n\nLaunch exit code: ' .. tostring(stackLaunchExitCode) .. '\n\nLog file:\n' .. stackLogPath .. '\n\nBatch file:\n' .. stackBatPath, 'critical')
+        LrDialogs.message('Stacking launch failed', 'Could not start FFmpeg.\n\nLaunch exit code: ' .. tostring(stackLaunchExitCode) .. '\n\nLog file:\n' .. stackLogPath .. '\n\nBatch file:\n' .. stackBatPath, 'critical')
         error('Stacking launch failed. See log: ' .. stackLogPath)
     end
 
-    local stackExitCode = waitForExit(stackExitPath, stackScope, useTrueAverageStack and 'FFmpeg is averaging' or 'enfuse is stacking', progressScope)
+    local stackExitCode = waitForExit(stackExitPath, stackScope, 'FFmpeg is Lighten-blending', progressScope)
     finishProgressScope(stackScope)
     if stackExitCode ~= 0 then
         LrDialogs.message('Stacking failed', 'Exit code: ' .. tostring(stackExitCode) .. '\n\nTemporary files were kept.\n\nLog file:\n' .. stackLogPath .. '\n\nBatch file:\n' .. stackBatPath, 'critical')
@@ -1033,7 +883,7 @@ function exportServiceProvider.processRenderedPhotos(functionContext, exportCont
     end
 
     if not LrFileUtils.exists(outputPath) then
-        LrDialogs.message('Stacked image missing', 'The stacking tool returned success, but the output TIFF was not found.\n\nExpected output:\n' .. outputPath .. '\n\nLog file:\n' .. stackLogPath, 'critical')
+        LrDialogs.message('Stacked image missing', 'FFmpeg returned success, but the output TIFF was not found.\n\nExpected output:\n' .. outputPath .. '\n\nLog file:\n' .. stackLogPath, 'critical')
         error('Stacked image missing. See log: ' .. stackLogPath)
     end
 
